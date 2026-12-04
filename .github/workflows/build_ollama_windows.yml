@@ -93,10 +93,15 @@ jobs:
             $env:CMAKE_GENERATOR = "Ninja"
             $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
             $vcReq = if ($env:TARGET_ARCH -eq "arm64") { "Microsoft.VisualStudio.Component.VC.Tools.ARM64" } else { "Microsoft.VisualStudio.Component.VC.Tools.x86.x64" }
-            $vsInstall = & $vswhere -latest -products * -version '[17.0,18.0)' -requires $vcReq -property installationPath
-            if ($LASTEXITCODE -ne 0 -or -not $vsInstall) {
-              throw "Visual Studio 2022 C++ tools ($vcReq) were not found."
+            if ($env:TARGET_ARCH -eq "arm64") {
+              $vsInstall = & $vswhere -latest -products * -requires $vcReq -property installationPath | Select-Object -First 1
+            } else {
+              $vsInstall = & $vswhere -latest -products * -version '[17.0,18.0)' -requires $vcReq -property installationPath | Select-Object -First 1
             }
+            if ($LASTEXITCODE -ne 0 -or -not $vsInstall) {
+              throw "Visual Studio C++ tools ($vcReq) were not found."
+            }
+            Write-Host "Using Visual Studio installation: $vsInstall"
             Import-Module (Join-Path $vsInstall "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
             $devArch = if ($env:TARGET_ARCH -eq "arm64") { "-arch=arm64 -host_arch=arm64 -no_logo" } else { "-arch=x64 -host_arch=x64 -no_logo" }
             Enter-VsDevShell -VsInstallPath $vsInstall -SkipAutomaticLocation -DevCmdArguments $devArch
