@@ -63,6 +63,16 @@ jobs:
           go-version-file: source/go.mod
           cache-dependency-path: source/go.sum
 
+      - name: Set up MSYS2 CLANGARM64 toolchain for ARM64 Go cgo
+        if: ${{ inputs.arch == 'arm64' }}
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANGARM64
+          update: false
+          install: >-
+            mingw-w64-clang-aarch64-clang
+            mingw-w64-clang-aarch64-lld
+
       - name: Build and stage Ollama payload
         id: build
         shell: pwsh
@@ -107,9 +117,27 @@ jobs:
             Enter-VsDevShell -VsInstallPath $vsInstall -SkipAutomaticLocation -DevCmdArguments $devArch
 
             # cpu clears dist; build it before adding GPU backends.
-            & .\scripts\build_windows.ps1 cpu ollama
-            if ($LASTEXITCODE -ne 0) {
-              throw "Upstream Windows build failed with exit code $LASTEXITCODE."
+            if ($env:TARGET_ARCH -eq "arm64") {
+              & .\scripts\build_windows.ps1 cpu
+              if ($LASTEXITCODE -ne 0) {
+                throw "Upstream Windows ARM64 CPU build failed with exit code $LASTEXITCODE."
+              }
+              $clangBin = "C:\msys64\clangarm64\bin"
+              if (-not (Test-Path (Join-Path $clangBin "clang.exe"))) {
+                throw "CLANGARM64 clang.exe not found at $clangBin"
+              }
+              $env:PATH = "$clangBin;$env:PATH"
+              $env:CC = Join-Path $clangBin "clang.exe"
+              $env:CXX = Join-Path $clangBin "clang++.exe"
+              & .\scripts\build_windows.ps1 ollama
+              if ($LASTEXITCODE -ne 0) {
+                throw "Upstream Windows ARM64 ollama Go build failed with exit code $LASTEXITCODE."
+              }
+            } else {
+              & .\scripts\build_windows.ps1 cpu ollama
+              if ($LASTEXITCODE -ne 0) {
+                throw "Upstream Windows build failed with exit code $LASTEXITCODE."
+              }
             }
 
             if ($env:TARGET_ARCH -ne "arm64") {
