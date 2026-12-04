@@ -120,9 +120,31 @@ jobs:
 
             # cpu clears dist; build it before adding GPU backends.
             if ($env:TARGET_ARCH -eq "arm64") {
-              & .\scripts\build_windows.ps1 cpu
+              # Upstream build_windows.ps1 `cpu` skips arm64 (assuming x64 cross-compile via cpuArm64).
+              # On a native windows-11-arm runner, build llama-server directly with MSVC ARM64 + Ninja.
+              $arm64DistDir = Join-Path $PWD "dist\windows-arm64"
+              if (Test-Path $arm64DistDir) { Remove-Item -Recurse -Force $arm64DistDir }
+              New-Item -ItemType Directory -Force -Path (Join-Path $arm64DistDir "lib\ollama") | Out-Null
+              & cmake -S llama\server -B build\llama-server-cpu_arm64 -G Ninja `
+                -DCMAKE_BUILD_TYPE=Release `
+                -DBUILD_SHARED_LIBS=ON `
+                -DGGML_BACKEND_DL=ON `
+                -DGGML_NATIVE=OFF `
+                -DGGML_OPENMP=OFF `
+                -DGGML_CPU_ALL_VARIANTS=OFF `
+                -DOLLAMA_RUNNER_DIR= `
+                -DOLLAMA_WINDOWS_RUNTIME_ARCH=arm64 `
+                --install-prefix $arm64DistDir
               if ($LASTEXITCODE -ne 0) {
-                throw "Upstream Windows ARM64 CPU build failed with exit code $LASTEXITCODE."
+                throw "Upstream Windows ARM64 llama-server cmake configure failed with exit code $LASTEXITCODE."
+              }
+              & cmake --build build\llama-server-cpu_arm64 --config Release --parallel
+              if ($LASTEXITCODE -ne 0) {
+                throw "Upstream Windows ARM64 llama-server cmake build failed with exit code $LASTEXITCODE."
+              }
+              & cmake --install build\llama-server-cpu_arm64 --component llama-server
+              if ($LASTEXITCODE -ne 0) {
+                throw "Upstream Windows ARM64 llama-server cmake install failed with exit code $LASTEXITCODE."
               }
               $msysRoot = if ($env:MSYS2_LOCATION) { $env:MSYS2_LOCATION } else { "C:\msys64" }
               $clangBin = Join-Path $msysRoot "clangarm64\bin"
@@ -135,6 +157,12 @@ jobs:
               & .\scripts\build_windows.ps1 ollama
               if ($LASTEXITCODE -ne 0) {
                 throw "Upstream Windows ARM64 ollama Go build failed with exit code $LASTEXITCODE."
+              }
+              foreach ($dll in @("libwinpthread-1.dll", "libc++.dll", "libunwind.dll")) {
+                $dllSrc = Join-Path $clangBin $dll
+                if (Test-Path $dllSrc -PathType Leaf) {
+                  Copy-Item -Path $dllSrc -Destination (Join-Path $arm64DistDir $dll) -Force
+                }
               }
             } else {
               & .\scripts\build_windows.ps1 cpu ollama
