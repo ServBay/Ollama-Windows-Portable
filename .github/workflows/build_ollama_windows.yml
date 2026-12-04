@@ -7,6 +7,12 @@ on:
         description: 'The Ollama version to build (e.g., 0.1.43). The workflow will checkout tag v<version>.'
         required: true
         type: string
+      arch:
+        description: 'Target Windows architecture (x64 or arm64)'
+        required: false
+        type: choice
+        options: [x64, arm64]
+        default: x64
       dry_run:
         description: 'Build and verify without creating or updating a Release'
         required: false
@@ -25,8 +31,8 @@ permissions:
 
 jobs:
   build:
-    # CUDA 12.8 supports Visual Studio 2022, not newer MSVC releases.
-    runs-on: windows-2022
+    # CUDA 12.8 on x64 requires windows-2022; ARM64 builds native CPU/Vulkan on windows-11-arm.
+    runs-on: ${{ inputs.arch == 'arm64' && 'windows-11-arm' || 'windows-2022' }}
     defaults:
       run:
         working-directory: source
@@ -63,15 +69,16 @@ jobs:
         env:
           # Keep VERSION free of spaces: upstream passes it through Go ldflags.
           VERSION: ${{ inputs.ollama_version }}
-          ARCH: amd64
+          TARGET_ARCH: ${{ inputs.arch || 'x64' }}
+          ARCH: ${{ inputs.arch == 'arm64' && 'arm64' || 'amd64' }}
           GOOS: windows
-          GOARCH: amd64
+          GOARCH: ${{ inputs.arch == 'arm64' && 'arm64' || 'amd64' }}
         run: |
           $ErrorActionPreference = "Stop"
           $payloadDir = Join-Path $env:GITHUB_WORKSPACE "staging\payload"
           New-Item -ItemType Directory -Force -Path $payloadDir | Out-Null
 
-          Write-Host "Starting build for Ollama version: $env:VERSION"
+          Write-Host "Starting build for Ollama version: $env:VERSION ($env:TARGET_ARCH)"
           $hasNativePayloadBuild =
             (Test-Path ".\scripts\build_windows.ps1") -and
             (Test-Path ".\llama\server\CMakeLists.txt")
@@ -85,69 +92,73 @@ jobs:
             }
             $env:CMAKE_GENERATOR = "Ninja"
             $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
-            $vsInstall = & $vswhere -latest -products * -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            $vcReq = if ($env:TARGET_ARCH -eq "arm64") { "Microsoft.VisualStudio.Component.VC.Tools.ARM64" } else { "Microsoft.VisualStudio.Component.VC.Tools.x86.x64" }
+            $vsInstall = & $vswhere -latest -products * -version '[17.0,18.0)' -requires $vcReq -property installationPath
             if ($LASTEXITCODE -ne 0 -or -not $vsInstall) {
-              throw "Visual Studio 2022 C++ tools were not found."
+              throw "Visual Studio 2022 C++ tools ($vcReq) were not found."
             }
             Import-Module (Join-Path $vsInstall "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
-            Enter-VsDevShell -VsInstallPath $vsInstall -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64 -no_logo'
+            $devArch = if ($env:TARGET_ARCH -eq "arm64") { "-arch=arm64 -host_arch=arm64 -no_logo" } else { "-arch=x64 -host_arch=x64 -no_logo" }
+            Enter-VsDevShell -VsInstallPath $vsInstall -SkipAutomaticLocation -DevCmdArguments $devArch
 
-            # cpu clears dist; build it before adding either GPU backend.
+            # cpu clears dist; build it before adding GPU backends.
             & .\scripts\build_windows.ps1 cpu ollama
             if ($LASTEXITCODE -ne 0) {
               throw "Upstream Windows build failed with exit code $LASTEXITCODE."
             }
 
-            $cudaToolkits = @(
-              @{
-                Version = "12.8"
-                Backend = "cuda12"
-                Url = "https://developer.download.nvidia.com/compute/cuda/12.8.0/local_installers/cuda_12.8.0_571.96_windows.exe"
-                Components = @("cudart", "nvcc", "cublas", "cublas_dev")
-              },
-              @{
-                Version = "13.0"
-                Backend = "cuda13"
-                Url = "https://developer.download.nvidia.com/compute/cuda/13.0.0/local_installers/cuda_13.0.0_windows.exe"
-                Components = @("cudart", "nvcc", "cublas", "cublas_dev", "crt", "nvvm", "nvptxcompiler")
-              }
-            )
-            $ProgressPreference = 'SilentlyContinue'
-            foreach ($toolkit in $cudaToolkits) {
-              $installer = Join-Path $env:RUNNER_TEMP "cuda-$($toolkit.Version)-installer.exe"
-              try {
-                Invoke-WebRequest -Uri $toolkit.Url -OutFile $installer
-                $components = @($toolkit.Components | ForEach-Object { "${_}_$($toolkit.Version)" })
-                $installation = Start-Process -FilePath $installer -ArgumentList (@("-s") + $components) -NoNewWindow -PassThru -Wait
-                if ($installation.ExitCode -ne 0) {
-                  throw "CUDA $($toolkit.Version) installation failed with exit code $($installation.ExitCode)."
+            if ($env:TARGET_ARCH -ne "arm64") {
+              $cudaToolkits = @(
+                @{
+                  Version = "12.8"
+                  Backend = "cuda12"
+                  Url = "https://developer.download.nvidia.com/compute/cuda/12.8.0/local_installers/cuda_12.8.0_571.96_windows.exe"
+                  Components = @("cudart", "nvcc", "cublas", "cublas_dev")
+                },
+                @{
+                  Version = "13.0"
+                  Backend = "cuda13"
+                  Url = "https://developer.download.nvidia.com/compute/cuda/13.0.0/local_installers/cuda_13.0.0_windows.exe"
+                  Components = @("cudart", "nvcc", "cublas", "cublas_dev", "crt", "nvvm", "nvptxcompiler")
                 }
-              }
-              finally {
-                # Remove only this downloaded installer to leave room for the ZIP.
-                if (Test-Path -LiteralPath $installer -PathType Leaf) {
-                  Remove-Item -LiteralPath $installer -Force
+              )
+              $ProgressPreference = 'SilentlyContinue'
+              foreach ($toolkit in $cudaToolkits) {
+                $installer = Join-Path $env:RUNNER_TEMP "cuda-$($toolkit.Version)-installer.exe"
+                try {
+                  Invoke-WebRequest -Uri $toolkit.Url -OutFile $installer
+                  $components = @($toolkit.Components | ForEach-Object { "${_}_$($toolkit.Version)" })
+                  $installation = Start-Process -FilePath $installer -ArgumentList (@("-s") + $components) -NoNewWindow -PassThru -Wait
+                  if ($installation.ExitCode -ne 0) {
+                    throw "CUDA $($toolkit.Version) installation failed with exit code $($installation.ExitCode)."
+                  }
                 }
-              }
+                finally {
+                  # Remove only this downloaded installer to leave room for the ZIP.
+                  if (Test-Path -LiteralPath $installer -PathType Leaf) {
+                    Remove-Item -LiteralPath $installer -Force
+                  }
+                }
 
-              # Upstream silently skips CUDA when no toolkit is found. Fail here
-              # instead, and check the final backend DLLs with the shared validator.
-              $cudaRoot = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v$($toolkit.Version)"
-              $nvcc = Join-Path $cudaRoot "bin\nvcc.exe"
-              if (-not (Test-Path -LiteralPath $nvcc -PathType Leaf)) {
-                throw "CUDA $($toolkit.Version) installation did not provide nvcc.exe."
-              }
-              $nvccVersion = & $nvcc --version
-              if ($LASTEXITCODE -ne 0 -or ($nvccVersion -join "`n") -notmatch "release $([regex]::Escape($toolkit.Version)),") {
-                throw "Unexpected nvcc version for CUDA $($toolkit.Version): $nvccVersion"
-              }
-              & .\scripts\build_windows.ps1 $toolkit.Backend
-              if ($LASTEXITCODE -ne 0) {
-                throw "Upstream $($toolkit.Backend) build failed with exit code $LASTEXITCODE."
+                # Upstream silently skips CUDA when no toolkit is found. Fail here
+                # instead, and check the final backend DLLs with the shared validator.
+                $cudaRoot = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v$($toolkit.Version)"
+                $nvcc = Join-Path $cudaRoot "bin\nvcc.exe"
+                if (-not (Test-Path -LiteralPath $nvcc -PathType Leaf)) {
+                  throw "CUDA $($toolkit.Version) installation did not provide nvcc.exe."
+                }
+                $nvccVersion = & $nvcc --version
+                if ($LASTEXITCODE -ne 0 -or ($nvccVersion -join "`n") -notmatch "release $([regex]::Escape($toolkit.Version)),") {
+                  throw "Unexpected nvcc version for CUDA $($toolkit.Version): $nvccVersion"
+                }
+                & .\scripts\build_windows.ps1 $toolkit.Backend
+                if ($LASTEXITCODE -ne 0) {
+                  throw "Upstream $($toolkit.Backend) build failed with exit code $LASTEXITCODE."
+                }
               }
             }
 
-            $distDir = Join-Path $env:GITHUB_WORKSPACE "source\dist\windows-amd64"
+            $distDir = Join-Path $env:GITHUB_WORKSPACE "source\dist\windows-$env:ARCH"
             if (-not (Test-Path $distDir -PathType Container)) {
               throw "Upstream build did not create the expected payload: $distDir"
             }
@@ -172,31 +183,33 @@ jobs:
           # CI runner's PATH but not on end-user machines, so ollama.exe dies
           # with STATUS_DLL_NOT_FOUND (0xC0000135) at launch. Locate the Go cgo
           # compiler and stage its MinGW runtime DLLs next to ollama.exe.
-          $gcc = Get-Command gcc.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $gcc) {
-            throw "gcc.exe not found on PATH; cannot stage MinGW runtime for ollama.exe."
-          }
-          $gccDir = Split-Path -Parent $gcc.Path
-          Write-Host "Staging MinGW runtime DLLs from: $gccDir"
-          $mingwRuntimeDlls = @(
-            "libwinpthread-1.dll",
-            "libgcc_s_seh-1.dll",
-            "libgcc_s_dw2-1.dll",
-            "libstdc++-6.dll"
-          )
-          $stagedRuntimeDlls = @()
-          foreach ($dll in $mingwRuntimeDlls) {
-            $src = Join-Path $gccDir $dll
-            if (Test-Path $src -PathType Leaf) {
-              Copy-Item -Path $src -Destination (Join-Path $payloadDir $dll) -Force
-              $stagedRuntimeDlls += $dll
-              Write-Host "  staged $dll"
+          if ($env:TARGET_ARCH -ne "arm64") {
+            $gcc = Get-Command gcc.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $gcc) {
+              throw "gcc.exe not found on PATH; cannot stage MinGW runtime for ollama.exe."
             }
+            $gccDir = Split-Path -Parent $gcc.Path
+            Write-Host "Staging MinGW runtime DLLs from: $gccDir"
+            $mingwRuntimeDlls = @(
+              "libwinpthread-1.dll",
+              "libgcc_s_seh-1.dll",
+              "libgcc_s_dw2-1.dll",
+              "libstdc++-6.dll"
+            )
+            $stagedRuntimeDlls = @()
+            foreach ($dll in $mingwRuntimeDlls) {
+              $src = Join-Path $gccDir $dll
+              if (Test-Path $src -PathType Leaf) {
+                Copy-Item -Path $src -Destination (Join-Path $payloadDir $dll) -Force
+                $stagedRuntimeDlls += $dll
+                Write-Host "  staged $dll"
+              }
+            }
+            if ($stagedRuntimeDlls.Count -eq 0) {
+              throw "No MinGW runtime DLLs found next to gcc.exe; ollama.exe would fail to launch on end-user machines."
+            }
+            "STAGED_MINGW_DLLS=$($stagedRuntimeDlls -join ',')" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           }
-          if ($stagedRuntimeDlls.Count -eq 0) {
-            throw "No MinGW runtime DLLs found next to gcc.exe; ollama.exe would fail to launch on end-user machines."
-          }
-          "STAGED_MINGW_DLLS=$($stagedRuntimeDlls -join ',')" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
           "BUILD_LAYOUT=$buildLayout" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Host "Build completed using the $buildLayout layout."
@@ -205,11 +218,12 @@ jobs:
         shell: pwsh
         env:
           BUILD_LAYOUT: ${{ steps.build.outputs.BUILD_LAYOUT }}
+          TARGET_ARCH: ${{ inputs.arch || 'x64' }}
         run: |
           $ErrorActionPreference = "Stop"
           $payloadDir = Join-Path $env:GITHUB_WORKSPACE "staging\payload"
           $validator = Join-Path $env:GITHUB_WORKSPACE ".github\scripts\verify_payload.py"
-          & python $validator --payload $payloadDir --layout $env:BUILD_LAYOUT
+          & python $validator --payload $payloadDir --layout $env:BUILD_LAYOUT --arch $env:TARGET_ARCH
           if ($LASTEXITCODE -ne 0) {
             throw "Payload verification failed with exit code $LASTEXITCODE."
           }
@@ -249,16 +263,17 @@ jobs:
         env:
           BUILD_LAYOUT: ${{ steps.build.outputs.BUILD_LAYOUT }}
           OLLAMA_VERSION: ${{ inputs.ollama_version }}
+          TARGET_ARCH: ${{ inputs.arch || 'x64' }}
         run: |
           $ErrorActionPreference = "Stop"
-          $zipFileName = "ollama-$env:OLLAMA_VERSION-win-x64.zip"
+          $zipFileName = "ollama-$env:OLLAMA_VERSION-win-$env:TARGET_ARCH.zip"
           $zipFilePath = Join-Path $env:GITHUB_WORKSPACE $zipFileName
           $payloadDir = Join-Path $env:GITHUB_WORKSPACE "staging\payload"
 
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           [System.IO.Compression.ZipFile]::CreateFromDirectory($payloadDir, $zipFilePath)
           $validator = Join-Path $env:GITHUB_WORKSPACE ".github\scripts\verify_payload.py"
-          & python $validator --archive $zipFilePath --layout $env:BUILD_LAYOUT
+          & python $validator --archive $zipFilePath --layout $env:BUILD_LAYOUT --arch $env:TARGET_ARCH
           if ($LASTEXITCODE -ne 0) {
             throw "ZIP verification failed with exit code $LASTEXITCODE."
           }
@@ -272,7 +287,7 @@ jobs:
         if: ${{ success() && inputs.dry_run }}
         uses: actions/upload-artifact@v4
         with:
-          name: ollama-${{ inputs.ollama_version }}-win-x64-dryrun
+          name: ollama-${{ inputs.ollama_version }}-win-${{ inputs.arch || 'x64' }}-dryrun
           path: ${{ steps.package.outputs.ZIP_FILE_PATH }}
           if-no-files-found: error
           compression-level: 0
@@ -283,9 +298,9 @@ jobs:
         if: ${{ success() && inputs.dry_run == false }}
         with:
           tag_name: v${{ inputs.ollama_version }}
-          name: Ollama ${{ inputs.ollama_version }} for Windows x64 (ServBay Build)
+          name: Ollama ${{ inputs.ollama_version }} for Windows (ServBay Build)
           body: |
-            This is a custom build of Ollama **v${{ inputs.ollama_version }}** for Windows x64.
+            This is a custom build of Ollama **v${{ inputs.ollama_version }}** for Windows (${{ inputs.arch || 'x64' }}).
 
           draft: false
           prerelease: false
@@ -314,7 +329,7 @@ jobs:
             -f event_type=upstream-release-ready `
             -f "client_payload[pkg]=ollama" `
             -f "client_payload[version]=$env:OLLAMA_VERSION" `
-            -f "client_payload[arch]=x64" `
+            -f "client_payload[arch]=${{ inputs.arch || 'x64' }}" `
             -f "client_payload[os]=windows" `
             -f "client_payload[dry_run]=$env:BUILDER_DRY_RUN"
           if ($LASTEXITCODE -ne 0) {

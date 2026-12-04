@@ -166,6 +166,20 @@ class PayloadTests(unittest.TestCase):
             with self.subTest(arguments=arguments):
                 self.assertNotEqual(self.run_cli(*arguments).returncode, 0)
 
+    def test_arm64_native_passes_without_cuda_and_still_requires_llama_binaries(self):
+        arm64_files = ("ollama.exe", "lib/ollama/llama-server.exe", "lib/ollama/llama-quantize.exe")
+        payload = self.make_payload(arm64_files)
+        archive = self.make_archive(arm64_files)
+        validator.validate_payload(payload, "native", arch="arm64")
+        validator.validate_archive(archive, "native", arch="arm64")
+        self.assertEqual(self.run_cli("--payload", payload, "--layout", "native", "--arch", "arm64").returncode, 0)
+        self.assertEqual(self.run_cli("--archive", archive, "--layout", "native", "--arch", "arm64").returncode, 0)
+        incomplete = self.root / "incomplete"
+        incomplete.mkdir()
+        (incomplete / "ollama.exe").write_bytes(b"payload bytes")
+        with self.assertRaises(validator.PayloadError):
+            validator.validate_payload(incomplete, "native", arch="arm64")
+
 
 if __name__ == "__main__":
     unittest.main()
