@@ -64,6 +64,7 @@ jobs:
           cache-dependency-path: source/go.sum
 
       - name: Set up MSYS2 CLANGARM64 toolchain for ARM64 Go cgo
+        id: msys2
         if: ${{ inputs.arch == 'arm64' }}
         uses: msys2/setup-msys2@v2
         with:
@@ -83,6 +84,7 @@ jobs:
           ARCH: ${{ inputs.arch == 'arm64' && 'arm64' || 'amd64' }}
           GOOS: windows
           GOARCH: ${{ inputs.arch == 'arm64' && 'arm64' || 'amd64' }}
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
         run: |
           $ErrorActionPreference = "Stop"
           $payloadDir = Join-Path $env:GITHUB_WORKSPACE "staging\payload"
@@ -122,7 +124,8 @@ jobs:
               if ($LASTEXITCODE -ne 0) {
                 throw "Upstream Windows ARM64 CPU build failed with exit code $LASTEXITCODE."
               }
-              $clangBin = "C:\msys64\clangarm64\bin"
+              $msysRoot = if ($env:MSYS2_LOCATION) { $env:MSYS2_LOCATION } else { "C:\msys64" }
+              $clangBin = Join-Path $msysRoot "clangarm64\bin"
               if (-not (Test-Path (Join-Path $clangBin "clang.exe"))) {
                 throw "CLANGARM64 clang.exe not found at $clangBin"
               }
